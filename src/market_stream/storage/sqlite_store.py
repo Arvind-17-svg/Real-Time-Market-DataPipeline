@@ -1,0 +1,189 @@
+"""SQLite serving store (WAL mode): consumers upsert, the dashboard reads concurrently.
+
+Every write is an idempotent upsert (design rule 5):
+- candles on (product_id, window_start)
+- alerts on alert_id
+
+Money is stored as TEXT (exact Decimal strings), times as fixed-width UTC ISO 8601
+("2026-12-16T17:01:00.000000Z") so they sort correctly as text.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from collections.abc import Iterable
+from datetime import UTC, datetime
+from decimal import Decimal
+from pathlib import Path
+from typing import Self
+
+from market_stream.models import Alert, Candle
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS candles (
+    product_id          TEXT    NOT NULL,
+    window_start        TEXT    NOT NULL,
+    window_end          TEXT    NOT NULL,
+    open                TEXT    NOT NULL,
+    high                TEXT    NOT NULL,
+    low                 TEXT    NOT NULL,
+    close               TEXT    NOT NULL,
+    volume              TEXT    NOT NULL,
+    vwap                TEXT    NOT NULL,
+    trade_count         INTEGER NOT NULL,
+    late_trades_dropped INTEGER NOT NULL,
+    updated_at          TEXT    NOT NULL,
+    PRIMARY KEY (product_id, window_start)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS alerts (
+    alert_id   TEXT PRIMARY KEY,
+    type       TEXT NOT NULL,
+    product_id TEXT NOT NULL,
+    event_time TEXT NOT NULL,
+    details    TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS alerts_by_time ON alerts (event_time);
+"""
+
+CANDLE_COLUMNS = (
+    "product_id, window_start, window_end, open, high, low, close, volume, vwap, "
+    "trade_count, late_trades_dropped"
+)
+
+
+def iso_utc(t: datetime) -> str:
+    return t.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _money(d: Decimal) -> str:
+    return format(d, "f")
+
+
+class SqliteStore:
+    def __init__(self, path: str | Path, *, read_only: bool = False) -> None:
+        self.path = Path(path)
+        if read_only:
+            self._conn = sqlite3.connect(
+                f"file:{self.path}?mode=ro", uri=True, timeout=30, isolation_level=None
+            )
+        else:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self._conn = sqlite3.connect(self.path, timeout=30, isolation_level=None)
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA synchronous=NORMAL")
+            self._conn.executescript(SCHEMA)
+        self._conn.execute("PRAGMA busy_timeout=30000")
+
+    def upsert(self, candles: Iterable[Candle] = (), alerts: Iterable[Alert] = ()) -> None:
+        """Write candles and alerts in one transaction."""
+        now = iso_utc(datetime.now(UTC))
+        candle_rows = [
+            (
+                c.product_id,
+                iso_utc(c.window_start),
+                iso_utc(c.window_end),
+                _money(c.open),
+                _money(c.high),
+                _money(c.low),
+                _money(c.close),
+                _money(c.volume),
+                _money(c.vwap),
+                c.trade_count,
+                c.late_trades_dropped,
+                now,
+            )
+            for c in candles
+        ]
+        alert_rows = [
+            (
+                a.alert_id,
+                a.type,
+                a.product_id,
+                iso_utc(a.event_time),
+                json.dumps(a.details, sort_keys=True),
+                now,
+            )
+            for a in alerts
+        ]
+        if not candle_rows and not alert_rows:
+            return
+        cur = self._conn.cursor()
+        cur.execute("BEGIN IMMEDIATE")
+        try:
+            cur.executemany(
+                f"""INSERT INTO candles ({CANDLE_COLUMNS}, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (product_id, window_start) DO UPDATE SET
+                        window_end = excluded.window_end, open = excluded.open,
+                        high = excluded.high, low = excluded.low, close = excluded.close,
+                        volume = excluded.volume, vwap = excluded.vwap,
+                        trade_count = excluded.trade_count,
+                        late_trades_dropped = excluded.late_trades_dropped,
+                        updated_at = excluded.updated_at""",
+                candle_rows,
+            )
+            cur.executemany(
+                """INSERT INTO alerts (alert_id, type, product_id, event_time, details, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?)
+                   ON CONFLICT (alert_id) DO UPDATE SET
+                       type = excluded.type, product_id = excluded.product_id,
+                       event_time = excluded.event_time, details = excluded.details,
+                       updated_at = excluded.updated_at""",
+                alert_rows,
+            )
+            cur.execute("COMMIT")
+        except BaseException:
+            cur.execute("ROLLBACK")
+            raise
+
+    def candles(self, product_id: str | None = None) -> list[Candle]:
+        sql = f"SELECT {CANDLE_COLUMNS} FROM candles"
+        params: tuple[str, ...] = ()
+        if product_id is not None:
+            sql += " WHERE product_id = ?"
+            params = (product_id,)
+        sql += " ORDER BY product_id, window_start"
+        return [
+            Candle(
+                product_id=row[0],
+                window_start=datetime.fromisoformat(row[1]),
+                window_end=datetime.fromisoformat(row[2]),
+                open=Decimal(row[3]),
+                high=Decimal(row[4]),
+                low=Decimal(row[5]),
+                close=Decimal(row[6]),
+                volume=Decimal(row[7]),
+                vwap=Decimal(row[8]),
+                trade_count=row[9],
+                late_trades_dropped=row[10],
+            )
+            for row in self._conn.execute(sql, params)
+        ]
+
+    def alerts(self) -> list[Alert]:
+        rows = self._conn.execute(
+            "SELECT alert_id, type, product_id, event_time, details FROM alerts "
+            "ORDER BY event_time, alert_id"
+        )
+        return [
+            Alert(
+                alert_id=r[0],
+                type=r[1],
+                product_id=r[2],
+                event_time=datetime.fromisoformat(r[3]),
+                details=json.loads(r[4]),
+            )
+            for r in rows
+        ]
+
+    def close(self) -> None:
+        self._conn.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()

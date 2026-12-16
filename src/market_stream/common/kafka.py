@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from datetime import datetime
 
-from confluent_kafka import KafkaError, Message, Producer
+from confluent_kafka import Consumer, KafkaError, Message, Producer
 from confluent_kafka.admin import AdminClient
 
 from market_stream.config import Settings
@@ -52,6 +53,24 @@ def build_producer(settings: Settings, *, client_id: str) -> Producer:
     )
 
 
+def build_consumer(settings: Settings, *, group_id: str, client_id: str) -> Consumer:
+    """Consumer with auto-commit off (design rule 5). Callers commit only after their
+    outputs are durable. auto.offset.reset only applies if a caller does not position
+    the partitions itself; recovery-aware consumers always do."""
+    return Consumer(
+        {
+            "bootstrap.servers": settings.kafka_bootstrap_servers,
+            "group.id": group_id,
+            "client.id": client_id,
+            "enable.auto.commit": False,
+            "auto.offset.reset": "earliest",
+            "session.timeout.ms": settings.consumer_session_timeout_ms,
+            "error_cb": _log_client_error,
+            "logger": librdkafka_log,
+        }
+    )
+
+
 def build_admin(settings: Settings) -> AdminClient:
     return AdminClient(
         {"bootstrap.servers": settings.kafka_bootstrap_servers, "logger": librdkafka_log}
@@ -80,13 +99,21 @@ def produce_with_retry(
     key: bytes | None,
     value: bytes,
     headers: Headers | None = None,
+    timestamp_ms: int | None = None,
     on_delivery: Callable[[KafkaError | None, Message], None] | None = None,
     retry_poll_s: float = 0.5,
 ) -> None:
-    """Enqueue one record; if the local queue is full, serve callbacks and retry."""
+    """Enqueue one record; if the local queue is full, serve callbacks and retry.
+
+    timestamp_ms sets the record's Kafka timestamp (default: now). Time-based seeks
+    (offsets_for_times) use it.
+    """
+    extra = {} if timestamp_ms is None else {"timestamp": timestamp_ms}
     while True:
         try:
-            producer.produce(topic, key=key, value=value, headers=headers, on_delivery=on_delivery)
+            producer.produce(
+                topic, key=key, value=value, headers=headers, on_delivery=on_delivery, **extra
+            )
             break
         except BufferError:
             log.warning("producer queue full (%d pending); polling before retry", len(producer))
@@ -100,5 +127,9 @@ def flush_producer(producer: Producer, timeout_s: float) -> int:
     if remaining:
         log.error("%d record(s) not delivered after %.0fs flush", remaining, timeout_s)
     else:
-        log.info("producer flushed")
+        log.debug("producer flushed")
     return remaining
+
+
+def to_epoch_ms(dt: datetime) -> int:
+    return int(dt.timestamp() * 1000)

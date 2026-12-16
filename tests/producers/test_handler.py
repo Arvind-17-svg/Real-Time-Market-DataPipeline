@@ -30,6 +30,10 @@ def test_only_valid_trades_reach_trades(
     assert [t.trade_id for t in produced] == [m["trade_id"] for m in expected]
     assert [r.key for r in fake_producer.on(TRADES)] == [m["product_id"].encode() for m in expected]
     assert all(r.headers is None for r in fake_producer.on(TRADES))
+    # Kafka record time is the trade's received_at (used by time-based recovery seeks).
+    assert [r.timestamp_ms for r in fake_producer.on(TRADES)] == [
+        int(t.received_at.timestamp() * 1000) for t in produced
+    ]
 
 
 def test_every_invalid_message_is_dead_lettered(

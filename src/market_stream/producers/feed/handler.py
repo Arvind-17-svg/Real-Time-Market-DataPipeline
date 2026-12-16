@@ -12,7 +12,7 @@ from datetime import datetime
 from confluent_kafka import Producer
 
 from market_stream.common.dlq import send_to_dlq
-from market_stream.common.kafka import DeliveryReporter, produce_with_retry
+from market_stream.common.kafka import DeliveryReporter, produce_with_retry, to_epoch_ms
 from market_stream.models import Trade
 from market_stream.producers.feed.adapter import (
     FeedError,
@@ -67,6 +67,9 @@ class FeedHandler:
             self._trades_topic,
             key=trade.product_id.encode(),
             value=trade.model_dump_json().encode(),
+            # Record time = received_at, so time-based recovery seeks behave the same
+            # for live data and for replayed recordings.
+            timestamp_ms=to_epoch_ms(trade.received_at),
             on_delivery=self.delivery,
         )
         self.trades[trade.product_id] += 1

@@ -150,11 +150,18 @@ These are the decisions interviewers will ask about. Do not weaken them for conv
 6. **Duplicates are expected.** WebSocket reconnects can resend trades. Deduplicate by
    `trade_id` within each open window in the candle builder, and per product in the gap
    detector.
-7. **Stateful consumers recover by replay, not by checkpointed state.** On partition
-   assignment, the candle builder and spike detector seek to the offset for
-   `now - (window + allowed lateness + safety margin)` using `offsets_for_times`, rebuild
-   their in-memory state, and re-emit. Idempotent upserts make the re-emitted results
-   harmless. Document this trade-off in the README.
+7. **Stateful consumers recover by replay, not by checkpointed state.** *(Amended in M3;
+   the original "seek to now - (window + lateness + margin)" skipped data after a long
+   downtime and emitted partial candles for the window the seek landed in.)* With every
+   offset commit, the consumer stores a **resume hint** in the commit metadata: the start
+   R of the earliest window it still has open, across all products in the partition. On
+   partition assignment it seeks to record time `R - margin` (never past the committed
+   offset), rebuilds state, and emits only windows starting at or after R; earlier
+   windows are tracked but suppressed as possibly partial. R is capped at
+   `RECOVERY_MAX_LOOKBACK_S` (default 1 h). A brand-new group starts at
+   `now - (window + lateness + margin)`. Kafka record timestamps are set to the trade's
+   `received_at`, so time-based seeks work the same for live data and replays.
+   Idempotent upserts make re-emitted results harmless. Logic: `common/recovery.py`.
 8. **Pure logic is separate from Kafka I/O.** `CandleAggregator`, `SpikeDetector` and
    `GapDetector` are plain classes with no Kafka imports, fully unit-tested. Thin runner
    modules wire them to consumers and producers.
@@ -219,9 +226,15 @@ Serialize `Decimal` as strings in JSON. Never convert prices to float in pipelin
 - Watermark per product = max event time seen minus `ALLOWED_LATENESS_S` (default 5).
 - A window closes when the watermark passes `window_end`; then emit the candle to
   `candles-1m` and upsert it into SQLite.
-- Trades for an already-closed window: increment `late_trades_dropped` on a running counter,
-  emit a `late_trade` alert (rate-limited), and do not reopen the window.
-- Deduplicate by `trade_id` within open windows.
+- Trades for an already-closed window: drop and count them, emit at most one `late_trade`
+  alert per (product, window), and do not reopen the window. A candle's
+  `late_trades_dropped` = late trades that arrived while the product's watermark was inside
+  that candle's minute (with no empty minutes, the same as "since the previous candle").
+- Deduplicate by `trade_id` within open windows and recently closed ones (so a trade re-sent
+  after a reconnect is a duplicate, not a late trade).
+- open/close are the trades with the smallest/largest `(event_time, trade_id)`, so
+  out-of-order arrival within the lateness allowance does not change a candle.
+- A product's last window closes when that product's next trade arrives (event time only).
 
 ### Spike detector (`consumers/spikes/`)
 
@@ -278,6 +291,7 @@ Real-Time-Market-DataPipeline/
 │   ├── common/
 │   │   ├── kafka.py               # producer/consumer factories, delivery reporting
 │   │   ├── dlq.py                 # dead-letter helper: raw bytes + error/stage/received_at
+│   │   ├── recovery.py            # restart planning: resume hint, seek, emit_from
 │   │   ├── shutdown.py            # SIGINT/SIGTERM handling
 │   │   └── log_setup.py
 │   ├── producers/
@@ -298,10 +312,11 @@ Real-Time-Market-DataPipeline/
 ├── scripts/create_topics.py
 ├── tests/
 │   ├── fixtures/                  # coinbase_messages.jsonl, malformed_messages.jsonl, trades_sample.jsonl.gz
-│   ├── common/                    # test_dlq.py
+│   ├── common/                    # test_dlq.py, test_recovery.py
+│   ├── storage/                   # test_sqlite_store.py
 │   ├── producers/                 # test_adapter.py, test_handler.py, test_replay.py, test_websocket.py
 │   ├── consumers/                 # test_candles.py, test_spikes.py, test_gaps.py, ...
-│   └── integration/               # replay fixture through Kafka, assert candles
+│   └── integration/               # test_dlq.py, test_candles_restart.py (real Kafka)
 └── data/                          # gitignored
 ```
 

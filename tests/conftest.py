@@ -29,6 +29,7 @@ class ProducedRecord:
     key: bytes | None
     value: bytes
     headers: list[tuple[str, bytes]] | None
+    timestamp_ms: int | None = None
 
     def header(self, name: str) -> str:
         assert self.headers is not None
@@ -50,8 +51,9 @@ class FakeProducer:
         value: bytes | None = None,
         headers: list[tuple[str, bytes]] | None = None,
         on_delivery: Any = None,
+        timestamp: int | None = None,
     ) -> None:
-        self.records.append(ProducedRecord(topic, key, value or b"", headers))
+        self.records.append(ProducedRecord(topic, key, value or b"", headers, timestamp))
 
     def poll(self, timeout: float = 0) -> int:
         return 0

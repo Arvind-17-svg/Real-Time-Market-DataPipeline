@@ -14,7 +14,7 @@ from datetime import UTC, datetime
 
 from confluent_kafka import KafkaError, Message, Producer
 
-from market_stream.common.kafka import Headers, produce_with_retry
+from market_stream.common.kafka import Headers, produce_with_retry, to_epoch_ms
 
 HEADER_ERROR = "error"
 HEADER_STAGE = "stage"
@@ -62,5 +62,6 @@ def send_to_dlq(
         key=key,
         value=raw_bytes(raw),
         headers=dlq_headers(error=error, stage=stage, received_at=received_at),
+        timestamp_ms=to_epoch_ms(received_at),
         on_delivery=on_delivery,
     )
