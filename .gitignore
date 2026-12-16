@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+build/
+dist/
+
+# Tooling caches
+.pytest_cache/
+.ruff_cache/
+
+# Local configuration
+.env
+
+# Pipeline output (raw Parquet, SQLite, ad-hoc recordings)
+data/
+
+# OS / editor
+.DS_Store
+.vscode/
+.idea/
