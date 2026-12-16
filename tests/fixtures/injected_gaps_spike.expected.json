@@ -1,0 +1,49 @@
+{
+  "source": "trades_sample.jsonl.gz",
+  "trades": 13381,
+  "sessions": [
+    1797457011115,
+    1797457373506
+  ],
+  "gaps": [
+    {
+      "product_id": "BTC-USD",
+      "first_missing_trade_id": 1189943329,
+      "last_missing_trade_id": 1189943331,
+      "missing": 3,
+      "during_reconnect": false,
+      "before_time": "2026-12-16T21:38:50.153841Z",
+      "after_time": "2026-12-16T21:38:51.321376Z"
+    },
+    {
+      "product_id": "ETH-USD",
+      "first_missing_trade_id": 864024163,
+      "last_missing_trade_id": 864024163,
+      "missing": 1,
+      "during_reconnect": false,
+      "before_time": "2026-12-16T21:40:49.904483Z",
+      "after_time": "2026-12-16T21:40:51.276390Z"
+    },
+    {
+      "product_id": "SOL-USD",
+      "first_missing_trade_id": 366865266,
+      "last_missing_trade_id": 366865270,
+      "missing": 5,
+      "during_reconnect": true,
+      "before_time": "2026-12-16T21:42:47.750606Z",
+      "after_time": "2026-12-16T21:42:57.382473Z"
+    }
+  ],
+  "spikes": [
+    {
+      "product_id": "ETH-USD",
+      "block_start": "2026-12-16T21:44:00+00:00",
+      "direction": "up",
+      "trade_id": 864024708,
+      "event_time": "2026-12-16T21:44:10.300261Z",
+      "price": "1363.34",
+      "ref_price": "1349.11",
+      "ref_time": "2026-12-16T21:43:09.341548Z"
+    }
+  ]
+}

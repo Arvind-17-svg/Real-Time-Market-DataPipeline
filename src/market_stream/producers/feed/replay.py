@@ -1,6 +1,8 @@
 """Record raw feed messages to JSON Lines, and replay them later.
 
-File format: one JSON object per line, `{"received_at": <ISO 8601 UTC>, "raw": <text>}`.
+File format: one JSON object per line,
+`{"received_at": <ISO 8601 UTC>, "session": <int>, "raw": <text>}` ("session" is optional
+and defaults to 0, so recordings made before it existed still replay).
 `raw` is the exact message text as received, so malformed messages survive a round trip.
 Paths ending in `.gz` are gzip-compressed transparently.
 
@@ -18,6 +20,8 @@ from collections.abc import AsyncIterator
 from datetime import datetime
 from pathlib import Path
 from typing import IO, Self
+
+from market_stream.producers.feed.frames import Frame
 
 log = logging.getLogger(__name__)
 
@@ -45,9 +49,11 @@ class Recorder:
         self.count = 0
         log.info("recording raw messages to %s", self.path)
 
-    def write(self, raw: str | bytes, received_at: datetime) -> None:
+    def write(self, frame: Frame) -> None:
+        raw = frame.raw
         text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else raw
-        self._fh.write(json.dumps({"received_at": received_at.isoformat(), "raw": text}))
+        record = {"received_at": frame.received_at.isoformat(), "session": frame.session}
+        self._fh.write(json.dumps({**record, "raw": text}))
         self._fh.write("\n")
         self.count += 1
 
@@ -75,7 +81,7 @@ class Replayer:
         self.path = Path(path)
         self.speed = speed
 
-    async def messages(self) -> AsyncIterator[tuple[str, datetime]]:
+    async def messages(self) -> AsyncIterator[Frame]:
         previous: datetime | None = None
         count = 0
         with _open_text(self.path, "r") as fh:
@@ -86,6 +92,7 @@ class Replayer:
                     record = json.loads(line)
                     raw = record["raw"]
                     received_at = datetime.fromisoformat(record["received_at"])
+                    session = int(record.get("session", 0))
                 except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
                     raise ValueError(f"{self.path}:{line_no}: bad recording line ({exc})") from exc
 
@@ -97,5 +104,5 @@ class Replayer:
                     await asyncio.sleep(0)
                 previous = received_at
                 count += 1
-                yield raw, received_at
+                yield Frame(raw, received_at, session)
         log.info("replay finished: %d message(s) from %s", count, self.path)

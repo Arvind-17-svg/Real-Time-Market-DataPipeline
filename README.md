@@ -7,20 +7,21 @@ Exchange feed, publishes them to Kafka, and processes them with independent cons
 The focus is **correctness under real-world messiness**: reconnects, duplicates, late data,
 gaps and malformed messages. It is not a trading system.
 
-> Status: **M1** (infrastructure and producer), **M2** (validation and dead-letter topic) and
-> **M3** (candle builder) are built. M4 adds spike and gap detection and the raw sink.
+> Status: **M1** (infrastructure and producer), **M2** (validation and dead-letter topic),
+> **M3** (candle builder) and **M4** (spike detector, gap detector, raw Parquet sink) are
+> built. M5 adds the dashboard and lag monitor.
 
 ## Layout
 
 ```
 src/market_stream/
 ├── config.py, models.py
-├── common/        Kafka factories, shutdown handling, logging
+├── common/        Kafka factories, shared consumer loop, recovery, shutdown, logging
 ├── producers/     feed/: Coinbase WebSocket -> Kafka `trades`
-├── consumers/     candles/ (M3); spikes, gaps, raw_sink (M4)
-└── storage/       SQLite serving store (candles, alerts)
-scripts/           create_topics.py
-tests/             producers/, consumers/, integration/, fixtures/
+├── consumers/     candles/, spikes/, gaps/, raw_sink/
+└── storage/       SQLite serving store (candles, alerts, gaps)
+scripts/           create_topics.py; fixtures/make_injected_fixture.py
+tests/             common/, producers/, consumers/, storage/, integration/, fixtures/
 ```
 
 ## How to run
@@ -39,8 +40,11 @@ python scripts/create_topics.py
 # 3. Producer: live feed -> `trades`
 python -m market_stream.producers.feed.main
 
-# 4. Candle builder (separate terminal): trades -> candles-1m + data/market.db
-python -m market_stream.consumers.candles.main
+# 4. Consumers, one terminal each (each is its own consumer group)
+python -m market_stream.consumers.candles.main    # -> candles-1m + SQLite candles
+python -m market_stream.consumers.spikes.main     # -> alerts + SQLite alerts
+python -m market_stream.consumers.gaps.main       # -> alerts + SQLite alerts and gaps
+python -m market_stream.consumers.raw_sink.main   # -> data/raw/**/*.parquet
 
 # 5. Watch trades, keyed by product
 docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh \
@@ -63,8 +67,16 @@ python -m market_stream.producers.feed.main \
 # Replay a recording (10x speed; --speed 0 = as fast as possible)
 python -m market_stream.producers.feed.main --replay tests/fixtures/trades_sample.jsonl.gz --speed 10
 
-# Look at candles
+# Replay the test recording with injected gaps and a price spike (see below)
+python -m market_stream.producers.feed.main --replay tests/fixtures/injected_gaps_spike.jsonl.gz --speed 0
+
+# Process what is in the topic and exit (any consumer)
+python -m market_stream.consumers.gaps.main --until-caught-up
+
+# Look at candles, alerts and gaps
 sqlite3 data/market.db "SELECT product_id, window_start, open, high, low, close, trade_count FROM candles ORDER BY window_start DESC LIMIT 10"
+sqlite3 data/market.db "SELECT type, product_id, event_time, details FROM alerts ORDER BY event_time DESC LIMIT 10"
+sqlite3 data/market.db "SELECT * FROM gaps ORDER BY after_time DESC LIMIT 10"
 
 # Tests and lint (integration tests run when Kafka is up, and skip otherwise)
 pytest && ruff check . && ruff format --check .
@@ -116,8 +128,84 @@ product's windows, and emits only windows it is sure are complete. So:
 - it never overwrites a good candle with a partial one.
 
 `tests/integration/test_candles_restart.py` proves it: the builder is hard-killed twice
-mid-stream (`CANDLES_DEBUG_CRASH_AFTER`), restarted, and its candles must equal an
+mid-stream (`DEBUG_CRASH_AFTER=<n>` hard-exits a consumer after n records, with no commit
+and no flush), restarted, and its candles must equal an
 uninterrupted run's, row for row.
+
+The candle builder, spike detector and gap detector share one Kafka loop
+(`common/consumer_runner.py`): assignment and replay planning, batch processing, and the
+order *upsert to SQLite → produce → wait for delivery → commit with resume hint*. Each
+detector is a pure class with no Kafka imports.
+
+## Spike detector
+
+For each trade, the detector compares its price with the price **60 s earlier by event
+time** (the last trade at or before `event_time − 60 s`) and alerts when the move is at
+least `SPIKE_THRESHOLD_PCT` (default 0.5 %). Alert details: `pct_change`, `direction`,
+`price`, `ref_price`, `ref_time`, `trade_id`.
+
+**Cooldown:** event time is split into fixed 2-minute blocks (`SPIKE_COOLDOWN_S`), and each
+product raises at most one alert per block. The alert ID is a hash of (type, product,
+block), so a replay produces the same alerts with the same IDs. Late (more than 5 s behind)
+and duplicate trades are ignored, as in the candle builder.
+
+## Gap detector
+
+Coinbase trade IDs are consecutive per product, so a missing trade shows up as a jump when
+the next one arrives:
+
+- `trade_id == last + 1`: normal.
+- `trade_id > last + 1`: a gap. One row goes to the SQLite `gaps` table (first and last
+  missing ID, count, the times on both sides) and one `trade_gap` alert is raised.
+- `trade_id <= last`: a duplicate (for example a `last_match` re-sent after a reconnect),
+  counted, no alert.
+
+**Reconnect tagging:** every trade carries `feed_session`, the time its WebSocket connection
+was opened. A gap whose two neighbouring trades came from different connections is tagged
+`during_reconnect=true`. Gap and alert IDs are deterministic, so replays only re-upsert.
+
+## Raw sink
+
+Every trade is written to Parquet as replayable history:
+
+```
+data/raw/date=YYYY-MM-DD/product=<id>/p<partition>-<first_offset>-<last_offset>.parquet
+```
+
+- A batch closes at 5,000 records (`RAW_SINK_BATCH_SIZE`), when record time crosses a
+  60 s boundary (`RAW_SINK_FLUSH_S`), or after 60 s with no new records.
+- Each file is written to a temporary name, synced, then renamed; offsets are committed
+  only after all of a batch's files are in place.
+- On start, the sink deletes every file of the partition at or after the offset it resumes
+  from (rewinding to the start of a file that straddles it), so each offset ends up in
+  exactly one file. A rerun over the same offsets (new group, or offsets reset) replaces
+  those files instead of adding duplicates. Count and record-time boundaries depend only on
+  the data, so an uninterrupted rerun produces the same file names too.
+- `price` and `size` are stored as `decimal128(38,18)` (exact). Each row also keeps
+  `kafka_partition` and `kafka_offset`.
+
+## Test recording with injected faults
+
+`scripts/fixtures/make_injected_fixture.py` turns the real 10-minute capture
+(`trades_sample.jsonl.gz`) into `injected_gaps_spike.jsonl.gz`, plus
+`injected_gaps_spike.expected.json` with the answers:
+
+| Injected | Expected result |
+|---|---|
+| 3 BTC-USD trades removed at ~2 min | one gap of 3 |
+| 1 ETH-USD trade removed at ~4 min | one gap of 1 |
+| 5 SOL-USD trades removed at ~6 min, with a new connection (`session`) from there on | one gap of 5, `during_reconnect=true` |
+| ETH-USD prices raised 1 % from 10 s into a cooldown block at ~8 min | exactly one spike, +1.05 % |
+
+The expected alerts come from what was injected, not from running the detectors. The
+generator is deterministic (same bytes every run).
+
+- `tests/integration/test_detectors.py` replays both recordings through Kafka. The real
+  capture must produce **no** alerts; the injected one must produce **exactly** the four
+  expected alerts and three gap rows, in SQLite and on the alerts topic.
+- `tests/integration/test_raw_sink.py` hard-kills the raw sink mid-batch and restarts it.
+  Every trade offset must be archived exactly once, the files must match an uninterrupted
+  run's, and a second run over the same offsets must leave the same files.
 
 ## Design decisions
 
@@ -126,10 +214,28 @@ uninterrupted run's, row for row.
   jumps of 2 to 3,944). The docs do not promise `trade_id` is contiguous, but they say messages
   can be dropped and advise tracking `last_trade_id` from the heartbeat channel. A live capture
   showed `trade_id` contiguous per product and heartbeat `last_trade_id` always in agreement.
-  The gap detector (M4) therefore tracks `trade_id` per product and cross-checks heartbeats.
+  The gap detector therefore tracks `trade_id` jumps per product.
+- **Heartbeats stay out of Kafka (M4).** The producer compares each heartbeat's
+  `last_trade_id` with the last trade it received and counts mismatches (`heartbeat_ahead` in
+  its stats log). A trade ID jump already shows every missing trade once the next trade
+  arrives, and putting heartbeats on `trades` would break the rule that it holds only
+  validated trades.
 - **Reconnects lose trades, and that is made visible.** The feed does not resend trades missed
   while disconnected. In a smoke run with two forced reconnects, every reconnect left a gap of
-  2 to 14 trades. The gap detector will tag these `during_reconnect=true`.
+  2 to 14 trades. The producer stamps each trade with `feed_session` (when its connection
+  opened), and the gap detector tags gaps that span two connections `during_reconnect=true`.
+  This works the same in replays, because recordings store the session too (older
+  recordings without it replay as session 0, "unknown", and are never tagged).
+- **Spike cooldown uses fixed event-time blocks.** A cooldown that starts at each alert
+  depends on which alert came first, so after a restart (replaying from part-way through) it
+  could pick a different alert. Fixed 2-minute blocks give at most one alert per product per
+  block, and depend only on the data, so replays are exact.
+- **One shared consumer loop.** Candles, spikes and gaps differ only in their pure logic and
+  how far back a restart must replay; `common/consumer_runner.py` holds the Kafka loop,
+  recovery planning and commit order once.
+- **The raw sink is exactly-once at the file level.** At-least-once delivery plus
+  offset-range file names and a cleanup on start of every file at or after the resume
+  offset mean a crash, restart or rerun never duplicates or loses a trade in the archive.
 - **`side` is stored as `maker_side`.** Coinbase reports the resting (maker) order's side, so
   `sell` means the aggressor bought. The field name says so, which prevents misreading it.
 - **`last_match` is treated as a trade.** It is sent once per product on every (re)subscribe.

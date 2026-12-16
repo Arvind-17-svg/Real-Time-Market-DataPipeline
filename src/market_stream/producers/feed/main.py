@@ -17,20 +17,20 @@ import logging
 import time
 from collections.abc import AsyncIterator
 from contextlib import aclosing
-from datetime import datetime
 
 from market_stream.common.kafka import build_producer, flush_producer
 from market_stream.common.log_setup import setup_logging
 from market_stream.common.shutdown import cancel_on_signals
 from market_stream.config import Settings, get_settings
 from market_stream.producers.feed.adapter import build_subscribe_message
+from market_stream.producers.feed.frames import Frame
 from market_stream.producers.feed.handler import FeedHandler
 from market_stream.producers.feed.replay import Recorder, Replayer
 from market_stream.producers.feed.websocket import FeedClient
 
 log = logging.getLogger("market_stream.producers.feed")
 
-RawStream = AsyncIterator[tuple[str | bytes, datetime]]
+RawStream = AsyncIterator[Frame]
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -91,10 +91,10 @@ async def run(args: argparse.Namespace, settings: Settings) -> None:
     next_stats = time.monotonic() + settings.feed_stats_interval_s
     try:
         async with aclosing(stream) as messages:
-            async for raw, received_at in messages:
+            async for frame in messages:
                 if recorder:
-                    recorder.write(raw, received_at)
-                feed.handle(raw, received_at)
+                    recorder.write(frame)
+                feed.handle(frame.raw, frame.received_at, frame.session)
                 if time.monotonic() >= next_stats:
                     feed.log_stats(**connection_stats())
                     next_stats += settings.feed_stats_interval_s

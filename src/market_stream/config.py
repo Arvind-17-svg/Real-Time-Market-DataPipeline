@@ -5,6 +5,7 @@ This is the only module allowed to hold URLs, hostnames or tunables.
 
 from __future__ import annotations
 
+from decimal import Decimal
 from functools import lru_cache
 from typing import Annotated, Literal
 
@@ -52,11 +53,33 @@ class Settings(BaseSettings):
     # Cap on how far back a restart replays, if one product has been idle for very long.
     recovery_max_lookback_s: float = Field(default=3600.0, gt=0)
 
+    # Testing only: a consumer hard-exits (no commit, no flush) after N records. 0 disables.
+    debug_crash_after: int = Field(default=0, ge=0)
+
     # --- Candle builder ---
     candles_group_id: str = "candle-builder"
     allowed_lateness_s: float = Field(default=5.0, ge=0)
-    # Testing only: hard-exit (no commit, no flush) after N trades. 0 disables.
-    candles_debug_crash_after: int = Field(default=0, ge=0)
+
+    # --- Spike detector ---
+    spikes_group_id: str = "spike-detector"
+    spike_threshold_pct: Decimal = Field(default=Decimal("0.5"), gt=0)  # percent
+    spike_window_s: float = Field(default=60.0, gt=0)
+    # At most one spike alert per product per block of this many seconds (event time).
+    spike_cooldown_s: float = Field(default=120.0, gt=0)
+
+    # --- Gap detector ---
+    gaps_group_id: str = "gap-detector"
+
+    # --- Raw sink ---
+    raw_sink_group_id: str = "raw-sink"
+    raw_sink_dir: str = "data/raw"
+    raw_sink_batch_size: int = Field(default=5000, gt=0)
+    # A batch also closes when record time crosses a boundary of this many seconds,
+    # or after this long with no new records (wall clock) on its partition.
+    raw_sink_flush_s: float = Field(default=60.0, gt=0)
+    raw_sink_idle_flush_s: float = Field(default=60.0, gt=0)
+    # The sink is an archive: a new group starts from the beginning of the topic.
+    raw_sink_start: Literal["latest", "earliest"] = "earliest"
 
     # --- Storage ---
     sqlite_path: str = "data/market.db"

@@ -69,3 +69,13 @@ def test_handle_returns_none_for_dead_letters(fake_producer: Any, received_at: d
     handler = FeedHandler(fake_producer, trades_topic=TRADES, dlq_topic=DLQ)
     assert handler.handle("not json", received_at) is None
     assert handler.counts["dlq"] == 1
+
+
+def test_trades_are_stamped_with_the_feed_session(
+    fake_producer: Any, coinbase_raw: dict[str, str], received_at: datetime
+) -> None:
+    handler = FeedHandler(fake_producer, trades_topic=TRADES, dlq_topic=DLQ)
+    handler.handle(coinbase_raw["match"], received_at, session=1797440000123)
+    handler.handle(coinbase_raw["last_match"], received_at)  # unknown session
+    sessions = [Trade.model_validate_json(r.value).feed_session for r in fake_producer.on(TRADES)]
+    assert sessions == [1797440000123, 0]

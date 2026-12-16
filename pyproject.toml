@@ -13,6 +13,7 @@ dependencies = [
     "websockets==17.4",
     "pydantic==2.14.4",
     "pydantic-settings==2.16.3",
+    "pyarrow==26.0.1",
 ]
 
 # Installed by default with `uv sync`.

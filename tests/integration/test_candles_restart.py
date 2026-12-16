@@ -2,7 +2,7 @@
 restarting it produces candles identical to an uninterrupted run over the same replay
 fixture.
 
-The builder runs as a separate process. The "kill" is CANDLES_DEBUG_CRASH_AFTER: a hard
+The builder runs as a separate process. The "kill" is DEBUG_CRASH_AFTER: a hard
 os._exit mid-batch, with no commit and no flush, so the restart must rebuild its state
 from Kafka. The interrupted run is killed twice, at different points, before finishing.
 """
@@ -18,7 +18,7 @@ from typing import Any
 
 import pytest
 
-from market_stream.consumers.candles.main import CRASH_EXIT_CODE
+from market_stream.common.consumer_runner import CRASH_EXIT_CODE
 from market_stream.models import Candle
 from market_stream.storage.sqlite_store import SqliteStore
 
@@ -31,7 +31,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 def _run_builder(env: dict[str, str], *, crash_after: int = 0) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, "-m", "market_stream.consumers.candles.main", "--until-caught-up"],
-        env={**env, "CANDLES_DEBUG_CRASH_AFTER": str(crash_after)},
+        env={**env, "DEBUG_CRASH_AFTER": str(crash_after)},
         cwd=REPO_ROOT,
         capture_output=True,
         text=True,

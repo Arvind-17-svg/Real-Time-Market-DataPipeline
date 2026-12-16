@@ -16,6 +16,10 @@ was already emitted. On partition assignment:
    and emit from the first complete window.
 4. No committed offset, "earliest": start at the beginning and emit everything.
 
+`extra_lookback` is history a consumer needs *before* R to decide correctly from R on
+(the spike detector compares each price with the price 60 s earlier); the seek moves
+back by that much more.
+
 The seek offset is never past the committed offset, so unprocessed data is never
 skipped however long the consumer was down. The margin absorbs the gap between exchange
 event time and Kafka record time (clock skew, ingest latency, out-of-order delivery).
@@ -33,21 +37,12 @@ from datetime import UTC, datetime, timedelta
 from confluent_kafka import OFFSET_INVALID, Consumer, TopicPartition
 
 from market_stream.common.kafka import to_epoch_ms
+from market_stream.common.time_utils import ceil_to, floor_to
 
 log = logging.getLogger(__name__)
 
 EventTimeOf = Callable[[bytes], datetime]
 HINT_VERSION = 1
-
-
-def floor_to(t: datetime, step: timedelta) -> datetime:
-    epoch = datetime(1970, 1, 1, tzinfo=UTC)
-    return epoch + ((t - epoch) // step) * step
-
-
-def ceil_to(t: datetime, step: timedelta) -> datetime:
-    floored = floor_to(t, step)
-    return floored if floored == t else floored + step
 
 
 def encode_resume_hint(resume_from: datetime | None) -> str:
@@ -122,6 +117,7 @@ class RecoveryPlanner:
         max_lookback: timedelta,
         start: str,
         event_time_of: EventTimeOf,
+        extra_lookback: timedelta = timedelta(0),
         timeout_s: float = 10.0,
     ) -> None:
         self._consumer = consumer
@@ -131,6 +127,7 @@ class RecoveryPlanner:
         self._lateness = lateness
         self._margin = margin
         self._max_lookback = max_lookback
+        self._extra = extra_lookback
         self._start = start
         self._event_time_of = event_time_of
         self._timeout_s = timeout_s
@@ -159,13 +156,16 @@ class RecoveryPlanner:
         if committed is None:
             if self._start == "earliest":
                 return PartitionPlan(partition, low, None, None, high, "new group: from earliest")
-            seek_time = fresh_seek_time(
-                now, window=self._window, lateness=self._lateness, margin=self._margin
+            seek_time = (
+                fresh_seek_time(
+                    now, window=self._window, lateness=self._lateness, margin=self._margin
+                )
+                - self._extra
             )
             return PartitionPlan(
                 partition,
                 self._offset_for_time(partition, seek_time, high),
-                emit_from_for(seek_time, window=self._window, margin=self._margin),
+                emit_from_for(seek_time, window=self._window, margin=self._margin + self._extra),
                 None,
                 high,
                 f"new group: from {seek_time.isoformat()}",
@@ -210,7 +210,7 @@ class RecoveryPlanner:
                 hint.isoformat(),
                 resume_from.isoformat(),
             )
-        seek_time = resume_from - self._margin
+        seek_time = resume_from - self._extra - self._margin
         seek_offset = min(self._offset_for_time(partition, seek_time, high), committed)
         return PartitionPlan(
             partition,

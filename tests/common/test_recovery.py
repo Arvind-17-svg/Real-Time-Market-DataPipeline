@@ -5,14 +5,13 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from market_stream.common.recovery import (
-    ceil_to,
     decode_resume_hint,
     emit_from_for,
     encode_resume_hint,
-    floor_to,
     fresh_seek_time,
     resume_window,
 )
+from market_stream.common.time_utils import ceil_to, floor_to
 
 MINUTE = timedelta(minutes=1)
 LATENESS = timedelta(seconds=5)

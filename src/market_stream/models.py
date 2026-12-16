@@ -58,6 +58,10 @@ class Trade(BaseModel):
     maker_side: Literal["buy", "sell"]
     event_time: UtcDatetime  # exchange timestamp
     received_at: UtcDatetime  # when our adapter received the message
+    # Which WebSocket connection delivered it (epoch ms when that connection opened).
+    # A trade_id gap whose two sides have different sessions spans a reconnect.
+    # 0 = unknown (records produced before this field existed).
+    feed_session: int = Field(default=0, ge=0, strict=True)
 
 
 class Candle(BaseModel):
@@ -76,6 +80,20 @@ class Candle(BaseModel):
     vwap: Money
     trade_count: int = Field(ge=0)
     late_trades_dropped: int = Field(ge=0)
+
+
+class Gap(BaseModel):
+    """Missing trade ids for one product: first..last missing, inclusive (M4)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    product_id: str
+    first_missing_trade_id: int = Field(ge=0)
+    last_missing_trade_id: int = Field(ge=0)
+    missing: int = Field(gt=0)
+    during_reconnect: bool
+    before_time: UtcDatetime  # event time of the last trade before the gap
+    after_time: UtcDatetime  # event time of the first trade after it
 
 
 class Alert(BaseModel):

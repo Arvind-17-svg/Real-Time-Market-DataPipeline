@@ -39,13 +39,17 @@ class FeedHandler:
         self.counts: Counter[str] = Counter()
         self._last_trade_id: dict[str, int] = {}
 
-    def handle(self, raw: str | bytes, received_at: datetime) -> FeedMessage | None:
+    def handle(
+        self, raw: str | bytes, received_at: datetime, session: int = 0
+    ) -> FeedMessage | None:
         """Process one message. Returns the parsed message, or None if it was dead-lettered."""
         try:
             msg = parse_message(raw, received_at)
         except InvalidMessageError as exc:
             self._dead_letter(exc, received_at)
             return None
+        if isinstance(msg, Trade) and session:
+            msg = msg.model_copy(update={"feed_session": session})
 
         match msg:
             case Trade():

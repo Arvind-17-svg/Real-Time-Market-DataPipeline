@@ -17,6 +17,8 @@ from datetime import UTC, datetime
 from websockets.asyncio.client import connect
 from websockets.exceptions import InvalidURI, WebSocketException
 
+from market_stream.producers.feed.frames import Frame
+
 log = logging.getLogger(__name__)
 
 MAX_MESSAGE_BYTES = 4 * 1024 * 1024
@@ -54,8 +56,9 @@ class FeedClient:
         self.disconnects = 0
         self.reconnects = 0
 
-    async def messages(self) -> AsyncIterator[tuple[str | bytes, datetime]]:
-        """Yield (raw message, received_at UTC) forever, reconnecting as needed."""
+    async def messages(self) -> AsyncIterator[Frame]:
+        """Yield frames forever, reconnecting as needed. Each connection gets a new
+        session id (its open time in epoch ms), so downstream can tell reconnects apart."""
         attempt = 0
         while True:
             reason = "closed by server"
@@ -72,10 +75,11 @@ class FeedClient:
                     else:
                         log.info("connected to %s", self._url)
                     connected_at = time.monotonic()
+                    session = int(datetime.now(UTC).timestamp() * 1000)
 
                     async for raw in ws:
                         attempt = 0  # a message arrived: the connection is healthy
-                        yield raw, datetime.now(UTC)
+                        yield Frame(raw, datetime.now(UTC), session)
                         if (
                             self._debug_disconnect_s
                             and time.monotonic() - connected_at >= self._debug_disconnect_s

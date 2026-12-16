@@ -4,7 +4,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
-from market_stream.models import Alert, Candle
+from market_stream.models import Alert, Candle, Gap
 from market_stream.storage.sqlite_store import SqliteStore
 
 T0 = datetime(2026, 12, 16, 12, 0, tzinfo=UTC)
@@ -65,3 +65,19 @@ def test_wal_mode_and_concurrent_reader(tmp_path: Path) -> None:
         assert mode == "wal"
         writer.upsert([candle()])
         assert reader.candles() == [candle()]
+
+
+def test_gap_upsert_is_idempotent_and_round_trips(tmp_path: Path) -> None:
+    gap = Gap(
+        product_id="SOL-USD",
+        first_missing_trade_id=101,
+        last_missing_trade_id=105,
+        missing=5,
+        during_reconnect=True,
+        before_time=T0,
+        after_time=T0 + timedelta(seconds=2, microseconds=7),
+    )
+    with SqliteStore(tmp_path / "m.db") as store:
+        store.upsert(gaps=[gap])
+        store.upsert(gaps=[gap])
+        assert store.gaps() == [gap]

@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import ROUND_HALF_EVEN, Context, Decimal
 
+from market_stream.consumers.outputs import Outputs
 from market_stream.models import Alert, Candle, Trade
 
 WINDOW = timedelta(minutes=1)
@@ -113,12 +114,6 @@ class _ProductState:
         return None if self.max_event_time is None else self.max_event_time - lateness
 
 
-@dataclass
-class AggregatorOutput:
-    candles: list[Candle] = field(default_factory=list)
-    alerts: list[Alert] = field(default_factory=list)
-
-
 class CandleAggregator:
     def __init__(self, allowed_lateness: timedelta, *, emit_from: datetime | None = None) -> None:
         if allowed_lateness < timedelta(0):
@@ -142,9 +137,16 @@ class CandleAggregator:
         starts = [min(st.open_windows) for st in self._products.values() if st.open_windows]
         return min(starts, default=None)
 
-    def add(self, trade: Trade) -> AggregatorOutput:
+    # Processor interface (common/consumer_runner.py)
+    def process(self, trade: Trade) -> Outputs:
+        return self.add(trade)
+
+    def resume_hint(self) -> datetime | None:
+        return self.earliest_open_window()
+
+    def add(self, trade: Trade) -> Outputs:
         state = self._products.setdefault(trade.product_id, _ProductState())
-        out = AggregatorOutput()
+        out = Outputs()
         start = window_start_of(trade.event_time)
         watermark = state.watermark(self._lateness)
 
@@ -176,7 +178,7 @@ class CandleAggregator:
         start: datetime,
         watermark: datetime,
         state: _ProductState,
-        out: AggregatorOutput,
+        out: Outputs,
     ) -> None:
         self.stats["late"] += 1
         state.late_by_minute[window_start_of(watermark)] += 1
@@ -198,7 +200,7 @@ class CandleAggregator:
             )
         )
 
-    def _close_ready(self, product_id: str, state: _ProductState, out: AggregatorOutput) -> None:
+    def _close_ready(self, product_id: str, state: _ProductState, out: Outputs) -> None:
         watermark = state.watermark(self._lateness)
         assert watermark is not None
         for start in sorted(s for s in state.open_windows if s + WINDOW <= watermark):

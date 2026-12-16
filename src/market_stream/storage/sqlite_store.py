@@ -3,6 +3,7 @@
 Every write is an idempotent upsert (design rule 5):
 - candles on (product_id, window_start)
 - alerts on alert_id
+- gaps on (product_id, first_missing_trade_id)
 
 Money is stored as TEXT (exact Decimal strings), times as fixed-width UTC ISO 8601
 ("2026-12-16T17:01:00.000000Z") so they sort correctly as text.
@@ -18,7 +19,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Self
 
-from market_stream.models import Alert, Candle
+from market_stream.models import Alert, Candle, Gap
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS candles (
@@ -46,6 +47,19 @@ CREATE TABLE IF NOT EXISTS alerts (
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS alerts_by_time ON alerts (event_time);
+
+CREATE TABLE IF NOT EXISTS gaps (
+    product_id             TEXT    NOT NULL,
+    first_missing_trade_id INTEGER NOT NULL,
+    last_missing_trade_id  INTEGER NOT NULL,
+    missing                INTEGER NOT NULL,
+    during_reconnect       INTEGER NOT NULL,
+    before_time            TEXT    NOT NULL,
+    after_time             TEXT    NOT NULL,
+    updated_at             TEXT    NOT NULL,
+    PRIMARY KEY (product_id, first_missing_trade_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS gaps_by_time ON gaps (after_time);
 """
 
 CANDLE_COLUMNS = (
@@ -77,8 +91,13 @@ class SqliteStore:
             self._conn.executescript(SCHEMA)
         self._conn.execute("PRAGMA busy_timeout=30000")
 
-    def upsert(self, candles: Iterable[Candle] = (), alerts: Iterable[Alert] = ()) -> None:
-        """Write candles and alerts in one transaction."""
+    def upsert(
+        self,
+        candles: Iterable[Candle] = (),
+        alerts: Iterable[Alert] = (),
+        gaps: Iterable[Gap] = (),
+    ) -> None:
+        """Write candles, alerts and gaps in one transaction."""
         now = iso_utc(datetime.now(UTC))
         candle_rows = [
             (
@@ -108,7 +127,20 @@ class SqliteStore:
             )
             for a in alerts
         ]
-        if not candle_rows and not alert_rows:
+        gap_rows = [
+            (
+                g.product_id,
+                g.first_missing_trade_id,
+                g.last_missing_trade_id,
+                g.missing,
+                int(g.during_reconnect),
+                iso_utc(g.before_time),
+                iso_utc(g.after_time),
+                now,
+            )
+            for g in gaps
+        ]
+        if not candle_rows and not alert_rows and not gap_rows:
             return
         cur = self._conn.cursor()
         cur.execute("BEGIN IMMEDIATE")
@@ -133,6 +165,18 @@ class SqliteStore:
                        event_time = excluded.event_time, details = excluded.details,
                        updated_at = excluded.updated_at""",
                 alert_rows,
+            )
+            cur.executemany(
+                """INSERT INTO gaps (product_id, first_missing_trade_id, last_missing_trade_id,
+                       missing, during_reconnect, before_time, after_time, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT (product_id, first_missing_trade_id) DO UPDATE SET
+                       last_missing_trade_id = excluded.last_missing_trade_id,
+                       missing = excluded.missing,
+                       during_reconnect = excluded.during_reconnect,
+                       before_time = excluded.before_time, after_time = excluded.after_time,
+                       updated_at = excluded.updated_at""",
+                gap_rows,
             )
             cur.execute("COMMIT")
         except BaseException:
@@ -175,6 +219,25 @@ class SqliteStore:
                 product_id=r[2],
                 event_time=datetime.fromisoformat(r[3]),
                 details=json.loads(r[4]),
+            )
+            for r in rows
+        ]
+
+    def gaps(self) -> list[Gap]:
+        rows = self._conn.execute(
+            "SELECT product_id, first_missing_trade_id, last_missing_trade_id, missing, "
+            "during_reconnect, before_time, after_time FROM gaps "
+            "ORDER BY product_id, first_missing_trade_id"
+        )
+        return [
+            Gap(
+                product_id=r[0],
+                first_missing_trade_id=r[1],
+                last_missing_trade_id=r[2],
+                missing=r[3],
+                during_reconnect=bool(r[4]),
+                before_time=datetime.fromisoformat(r[5]),
+                after_time=datetime.fromisoformat(r[6]),
             )
             for r in rows
         ]

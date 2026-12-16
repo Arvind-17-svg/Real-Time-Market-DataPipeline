@@ -62,7 +62,9 @@ Checked against the Coinbase Exchange docs and a live 90-second capture (3,709 t
    channel. Use the heartbeat channel to track the last trade ID." In the capture,
    `trade_id` was contiguous per product (0 gaps), and the heartbeat's `last_trade_id`
    matched the last trade received in all 270 checks. **Decision: the gap detector uses
-   `trade_id` per product, cross-checked against heartbeat `last_trade_id`.** Trades missed
+   `trade_id` jumps per product.** *(Amended in M4: heartbeats stay out of Kafka; the
+   producer compares each heartbeat's `last_trade_id` with the last trade it received and
+   counts mismatches as `heartbeat_ahead` in its stats.)* Trades missed
    during a reconnect are *not* resent: a smoke run with 2 forced reconnects showed 5 gaps
    (2 to 14 trades) right at the post-reconnect `last_match`.
 4. **On subscribe**, the first message per product is `last_match` (same fields as `match`):
@@ -181,6 +183,7 @@ class Trade(BaseModel):
     maker_side: Literal["buy", "sell"]  # resting order's side, as the exchange reports it
     event_time: datetime  # from the exchange, timezone-aware UTC
     received_at: datetime  # when our adapter received it, UTC
+    feed_session: int = 0  # epoch ms when its WebSocket connection opened; 0 = unknown (M4)
 
 
 class Candle(BaseModel):
@@ -203,6 +206,16 @@ class Alert(BaseModel):
     product_id: str
     event_time: datetime
     details: dict  # e.g. {"pct_change": "0.82", "window_s": 60}
+
+
+class Gap(BaseModel):  # M4: one row of the SQLite gaps table
+    product_id: str
+    first_missing_trade_id: int  # inclusive
+    last_missing_trade_id: int  # inclusive
+    missing: int
+    during_reconnect: bool
+    before_time: datetime  # event time of the trade before the gap
+    after_time: datetime  # event time of the trade after the gap
 ```
 
 Serialize `Decimal` as strings in JSON. Never convert prices to float in pipeline logic.
@@ -211,8 +224,10 @@ Serialize `Decimal` as strings in JSON. Never convert prices to float in pipelin
 
 ### Feed adapter and producer (`producers/feed/`)
 
-- Connect, subscribe to the trade channel (and heartbeat if useful for gap detection) for
-  `PRODUCTS` (default `BTC-USD,ETH-USD,SOL-USD`).
+- Connect, subscribe to `matches` and `heartbeat` for `PRODUCTS` (default
+  `BTC-USD,ETH-USD,SOL-USD`). Heartbeats are checked in the producer, never produced.
+- Stamp every trade with `feed_session` (epoch ms when its WebSocket connection opened;
+  0 = unknown) so consumers can tell connections apart. Recordings store it as `session`.
 - Reconnect with exponential backoff and jitter (cap at 30 s); resubscribe after reconnect;
   log every disconnect and reconnect with a counter.
 - Produce validated trades to `trades` with key `product_id`.
@@ -238,25 +253,32 @@ Serialize `Decimal` as strings in JSON. Never convert prices to float in pipelin
 
 ### Spike detector (`consumers/spikes/`)
 
-- Per product, keep a 60-second event-time buffer of prices.
+- Per product, keep a 60-second event-time buffer of prices. `price_60s_ago` is the
+  last trade at or before `event_time - 60 s`.
 - Alert when `abs(price_now - price_60s_ago) / price_60s_ago >= SPIKE_THRESHOLD_PCT`
   (default 0.5%).
-- Cooldown per product (default 120 s of event time) to prevent alert storms.
+- Cooldown *(amended in M4)*: fixed event-time blocks of `SPIKE_COOLDOWN_S` (default 120 s),
+  at most one alert per product per block, `alert_id = hash(type, product, block)`. Unlike
+  a cooldown that starts at each alert, this depends only on the data, so replays after a
+  restart reproduce the same alerts. Late and duplicate trades are ignored.
 
 ### Gap detector (`consumers/gaps/`)
 
-- Uses `trade_id` per product, cross-checked against heartbeat `last_trade_id`
-  (see "Verified facts").
+- Uses `trade_id` per product (see "Verified facts").
 - Per product, track the last seen value; a jump greater than 1 records a gap (from, to,
   missing count) as a `trade_gap` alert and a row in the SQLite `gaps` table.
 - Values less than or equal to the last seen are duplicates: count them, don't alert.
-- Gaps that coincide with a logged reconnect are tagged `during_reconnect=true`.
+- A gap whose neighbouring trades have different, known `feed_session` values spans a
+  reconnect and is tagged `during_reconnect=true`.
 
 ### Raw sink (`consumers/raw_sink/`)
 
-- Batch by count or time (default 5,000 trades or 60 s).
+- Batch by count or time (default 5,000 trades, a 60 s record-time boundary, or 60 s idle).
 - Path: `data/raw/date=YYYY-MM-DD/product=<id>/p<partition>-<first_offset>-<last_offset>.parquet`.
 - Commit offsets only after the file is fully written (write to a temp name, then rename).
+- On start, delete the partition's files at or after the resume offset (rewinding to the
+  start of a straddling file), so every offset is archived exactly once.
+- `price`/`size` as `decimal128(38,18)`; a new group starts at the earliest offset.
 
 ### Lag monitor (`monitoring/lag.py`)
 
@@ -287,21 +309,25 @@ Real-Time-Market-DataPipeline/
 ├── .env.example
 ├── src/market_stream/
 │   ├── config.py
-│   ├── models.py                  # Trade, Candle, Alert
+│   ├── models.py                  # Trade, Candle, Alert, Gap
 │   ├── common/
 │   │   ├── kafka.py               # producer/consumer factories, delivery reporting
 │   │   ├── dlq.py                 # dead-letter helper: raw bytes + error/stage/received_at
 │   │   ├── recovery.py            # restart planning: resume hint, seek, emit_from
+│   │   ├── consumer_runner.py     # shared Kafka loop for candles, spikes, gaps
+│   │   ├── time_utils.py          # floor_to / ceil_to (pure)
 │   │   ├── shutdown.py            # SIGINT/SIGTERM handling
 │   │   └── log_setup.py
 │   ├── producers/
 │   │   └── feed/
 │   │       ├── adapter.py         # the only module that knows Coinbase's format
+│   │       ├── frames.py          # Frame: raw message + received_at + session
 │   │       ├── websocket.py       # connect, subscribe, reconnect with backoff
 │   │       ├── replay.py          # --record / --replay
 │   │       ├── handler.py         # routes trades -> trades, invalid -> trades.dlq
 │   │       └── main.py
 │   ├── consumers/
+│   │   ├── outputs.py             # Outputs: candles, alerts, gaps (pure)
 │   │   ├── candles/               # aggregator.py (pure) + main.py
 │   │   ├── spikes/                # detector.py (pure) + main.py
 │   │   ├── gaps/                  # detector.py (pure) + main.py
@@ -309,14 +335,19 @@ Real-Time-Market-DataPipeline/
 │   ├── storage/sqlite_store.py    # written by consumers, read by the dashboard
 │   ├── monitoring/lag.py
 │   └── dashboard/app.py
-├── scripts/create_topics.py
+├── scripts/
+│   ├── create_topics.py
+│   └── fixtures/make_injected_fixture.py  # injected gaps + spike, with expected results
 ├── tests/
-│   ├── fixtures/                  # coinbase_messages.jsonl, malformed_messages.jsonl, trades_sample.jsonl.gz
+│   ├── fixtures/                  # coinbase_messages.jsonl, malformed_messages.jsonl, trades_sample.jsonl.gz,
+│   │                              # injected_gaps_spike.jsonl.gz + .expected.json
 │   ├── common/                    # test_dlq.py, test_recovery.py
 │   ├── storage/                   # test_sqlite_store.py
 │   ├── producers/                 # test_adapter.py, test_handler.py, test_replay.py, test_websocket.py
-│   ├── consumers/                 # test_candles.py, test_spikes.py, test_gaps.py, ...
-│   └── integration/               # test_dlq.py, test_candles_restart.py (real Kafka)
+│   ├── consumers/                 # test_candles.py, test_spikes.py, test_gaps.py, test_raw_sink.py,
+│   │                              # test_injected_fixture.py
+│   └── integration/               # test_dlq.py, test_candles_restart.py, test_detectors.py,
+│                                  # test_raw_sink.py (real Kafka)
 └── data/                          # gitignored
 ```
 
