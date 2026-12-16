@@ -77,7 +77,7 @@ def produce_with_retry(
     producer: Producer,
     topic: str,
     *,
-    key: bytes,
+    key: bytes | None,
     value: bytes,
     headers: Headers | None = None,
     on_delivery: Callable[[KafkaError | None, Message], None] | None = None,

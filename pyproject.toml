@@ -15,7 +15,8 @@ dependencies = [
     "pydantic-settings==2.16.3",
 ]
 
-[project.optional-dependencies]
+# Installed by default with `uv sync`.
+[dependency-groups]
 dev = [
     "pytest==9.2.0",
     "ruff==0.17.6",
@@ -38,3 +39,4 @@ select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF", "N"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra --import-mode=importlib"
+markers = ["integration: needs a running Kafka broker (skipped when unreachable)"]

@@ -101,6 +101,13 @@ _DROP = object()
         ({"time": "not-a-time"}, "event_time"),
         ({"time": "2026-12-16T17:01:44"}, "event_time"),  # no timezone
         ({"trade_id": "1189477394"}, "trade_id"),  # must be an int
+        ({"trade_id": True}, "trade_id"),  # bool is not an int here
+        ({"price": None}, "price"),
+        ({"price": "NaN"}, "price"),
+        ({"price": "Infinity"}, "price"),
+        ({"price": ""}, "price"),
+        ({"product_id": ""}, "product_id"),
+        ({"side": "BUY"}, "maker_side"),  # case matters
     ],
 )
 def test_malformed_trades_raise(
@@ -116,7 +123,26 @@ def test_malformed_trades_raise(
     assert info.value.raw == raw
 
 
-@pytest.mark.parametrize("raw", ["not json", "[1, 2]", '{"no_type": 1}', b"\xff\xfe"])
+def test_invalid_trade_keeps_product_id_for_dlq_key(
+    coinbase_raw: dict[str, str], received_at: datetime
+) -> None:
+    with pytest.raises(InvalidMessageError) as info:
+        parse_message(_mutated_match(coinbase_raw, price="abc"), received_at)
+    assert info.value.product_id == "BTC-USD"
+
+
+@pytest.mark.parametrize("product_id", ["", 42, None])
+def test_unusable_product_id_gives_no_key(
+    coinbase_raw: dict[str, str], received_at: datetime, product_id: object
+) -> None:
+    with pytest.raises(InvalidMessageError) as info:
+        parse_message(_mutated_match(coinbase_raw, product_id=product_id), received_at)
+    assert info.value.product_id is None
+
+
+@pytest.mark.parametrize(
+    "raw", ["not json", "", "[1, 2]", "null", '{"no_type": 1}', '{"type": 5}', b"\xff\xfe"]
+)
 def test_unparseable_messages_raise(raw: str | bytes, received_at: datetime) -> None:
     with pytest.raises(InvalidMessageError):
         parse_message(raw, received_at)

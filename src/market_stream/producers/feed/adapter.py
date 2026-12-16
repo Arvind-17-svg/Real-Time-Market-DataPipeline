@@ -65,12 +65,19 @@ FeedMessage = Trade | Heartbeat | SubscriptionsAck | FeedError | Ignored
 
 
 class InvalidMessageError(Exception):
-    """A message that could not be mapped. Carries the raw payload for the DLQ (M2)."""
+    """A message that could not be mapped. Carries what the dead-letter topic needs:
+    the raw payload, the reason, and the product id when one could still be read."""
 
-    def __init__(self, reason: str, raw: str | bytes) -> None:
+    def __init__(self, reason: str, raw: str | bytes, product_id: str | None = None) -> None:
         super().__init__(reason)
         self.reason = reason
         self.raw = raw
+        self.product_id = product_id
+
+
+def _product_id_of(msg: dict[str, Any]) -> str | None:
+    value = msg.get("product_id")
+    return value if isinstance(value, str) and value else None
 
 
 def build_subscribe_message(products: list[str]) -> str:
@@ -90,7 +97,7 @@ def parse_message(raw: str | bytes, received_at: datetime) -> FeedMessage:
 
     msg_type = msg.get("type")
     if not isinstance(msg_type, str):
-        raise InvalidMessageError("missing or non-string 'type'", raw)
+        raise InvalidMessageError("missing or non-string 'type'", raw, _product_id_of(msg))
 
     if msg_type in TRADE_TYPES:
         return _parse_trade(msg, raw, received_at)
@@ -106,7 +113,9 @@ def parse_message(raw: str | bytes, received_at: datetime) -> FeedMessage:
 def _require(msg: dict[str, Any], fields: tuple[str, ...], raw: str | bytes) -> None:
     missing = [f for f in fields if f not in msg]
     if missing:
-        raise InvalidMessageError(f"{msg['type']}: missing field(s) {missing}", raw)
+        raise InvalidMessageError(
+            f"{msg['type']}: missing field(s) {missing}", raw, _product_id_of(msg)
+        )
 
 
 def _validation_reason(msg_type: str, exc: ValidationError) -> str:
@@ -127,7 +136,9 @@ def _parse_trade(msg: dict[str, Any], raw: str | bytes, received_at: datetime) -
             received_at=received_at,
         )
     except ValidationError as exc:
-        raise InvalidMessageError(_validation_reason(msg["type"], exc), raw) from exc
+        raise InvalidMessageError(
+            _validation_reason(msg["type"], exc), raw, _product_id_of(msg)
+        ) from exc
 
 
 def _parse_heartbeat(msg: dict[str, Any], raw: str | bytes) -> Heartbeat:
@@ -139,7 +150,9 @@ def _parse_heartbeat(msg: dict[str, Any], raw: str | bytes) -> Heartbeat:
             event_time=msg["time"],
         )
     except ValidationError as exc:
-        raise InvalidMessageError(_validation_reason("heartbeat", exc), raw) from exc
+        raise InvalidMessageError(
+            _validation_reason("heartbeat", exc), raw, _product_id_of(msg)
+        ) from exc
 
 
 def _parse_subscriptions(msg: dict[str, Any], raw: str | bytes) -> SubscriptionsAck:

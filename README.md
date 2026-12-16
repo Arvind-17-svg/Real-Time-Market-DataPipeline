@@ -7,7 +7,8 @@ Exchange feed, publishes them to Kafka, and processes them with independent cons
 The focus is **correctness under real-world messiness**: reconnects, duplicates, late data,
 gaps and malformed messages. It is not a trading system.
 
-> Status: **M1 (infrastructure and producer)** is built. Consumers come in M3 to M5.
+> Status: **M1 (infrastructure and producer)** and **M2 (validation and dead-letter topic)**
+> are built. Consumers come in M3 to M5.
 
 ## Layout
 
@@ -27,7 +28,7 @@ Requires Docker Desktop and Python 3.11+.
 
 ```bash
 # 1. Python environment
-uv venv -p 3.12 .venv && uv pip install -e ".[dev]"
+uv sync                                    # creates .venv with dev tools
 cp .env.example .env                       # optional: every setting has a default
 
 # 2. Kafka (single KRaft broker) and topics
@@ -58,9 +59,29 @@ python -m market_stream.producers.feed.main \
 # Replay a recording (10x speed; --speed 0 = as fast as possible)
 python -m market_stream.producers.feed.main --replay tests/fixtures/trades_sample.jsonl.gz --speed 10
 
-# Tests and lint
+# Tests and lint (integration tests run when Kafka is up, and skip otherwise)
 pytest && ruff check . && ruff format --check .
 ```
+
+## Dead-letter topic
+
+Every message the adapter cannot turn into a valid `Trade` (bad JSON, missing fields,
+non-numeric or float price, unknown side, timestamp without a timezone, and so on) is
+published to `trades.dlq` **byte for byte as received**, never to `trades`. Each record has
+three headers:
+
+| Header | Example |
+|---|---|
+| `error` | `match: price: Input should be a valid decimal` (cut to 1,000 characters) |
+| `stage` | `feed.adapter` |
+| `received_at` | `2026-12-16T17:01:44.600000+00:00` |
+
+The key is the message's product ID when it can still be read, otherwise empty. In the
+Kafka UI, open **Topics → trades.dlq → Messages** and expand a message to see its headers.
+
+`tests/fixtures/malformed_messages.jsonl` holds 17 broken messages (each a real trade
+with one field damaged) mixed with valid ones. `tests/integration/test_dlq.py` replays it
+through Kafka into throwaway topics and checks every message lands where it should.
 
 ## Design decisions
 
@@ -86,4 +107,9 @@ pytest && ruff check . && ruff format --check .
   that reports any records left undelivered.
 - **Replay is deterministic.** Recordings keep the exact raw text and the original
   `received_at`, so replaying a file always produces identical trades.
-- **Until M2, invalid messages are logged and skipped**; M2 routes them to `trades.dlq`.
+- **Invalid messages are dead-lettered, never dropped or passed on.** They keep their exact
+  original bytes so they can be inspected or replayed after a fix; the `error`, `stage` and
+  `received_at` headers say what failed, where and when. Exchange `error` messages and
+  message types we don't use are not bad data, so they are only logged.
+- **The DLQ helper is shared.** It lives in `common/dlq.py` so consumers (M3+) can use it for
+  records they cannot deserialize, with their own `stage` value.

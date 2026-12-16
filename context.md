@@ -277,7 +277,7 @@ Real-Time-Market-DataPipeline/
 │   ├── models.py                  # Trade, Candle, Alert
 │   ├── common/
 │   │   ├── kafka.py               # producer/consumer factories, delivery reporting
-│   │   ├── dlq.py                 # dead-letter helper (M2)
+│   │   ├── dlq.py                 # dead-letter helper: raw bytes + error/stage/received_at
 │   │   ├── shutdown.py            # SIGINT/SIGTERM handling
 │   │   └── log_setup.py
 │   ├── producers/
@@ -285,6 +285,7 @@ Real-Time-Market-DataPipeline/
 │   │       ├── adapter.py         # the only module that knows Coinbase's format
 │   │       ├── websocket.py       # connect, subscribe, reconnect with backoff
 │   │       ├── replay.py          # --record / --replay
+│   │       ├── handler.py         # routes trades -> trades, invalid -> trades.dlq
 │   │       └── main.py
 │   ├── consumers/
 │   │   ├── candles/               # aggregator.py (pure) + main.py
@@ -296,8 +297,9 @@ Real-Time-Market-DataPipeline/
 │   └── dashboard/app.py
 ├── scripts/create_topics.py
 ├── tests/
-│   ├── fixtures/                  # coinbase_messages.jsonl, trades_sample.jsonl.gz
-│   ├── producers/                 # test_adapter.py, test_replay.py, test_websocket.py
+│   ├── fixtures/                  # coinbase_messages.jsonl, malformed_messages.jsonl, trades_sample.jsonl.gz
+│   ├── common/                    # test_dlq.py
+│   ├── producers/                 # test_adapter.py, test_handler.py, test_replay.py, test_websocket.py
 │   ├── consumers/                 # test_candles.py, test_spikes.py, test_gaps.py, ...
 │   └── integration/               # replay fixture through Kafka, assert candles
 └── data/                          # gitignored
