@@ -27,9 +27,10 @@ LATENCY_WINDOW = timedelta(minutes=5)
 
 
 @st.cache_resource
-def _monitor(bootstrap: str, timeout_s: float) -> LagMonitor:
+def _monitor() -> LagMonitor:
+    """One admin client for the dashboard's lifetime (settings are read once)."""
     settings = get_settings()
-    return LagMonitor(build_admin(settings), timeout_s=timeout_s)
+    return LagMonitor(build_admin(settings), timeout_s=settings.monitor_timeout_s)
 
 
 def _fmt_age(age: timedelta | None) -> str:
@@ -100,7 +101,7 @@ def _trades_figure(df: pd.DataFrame) -> go.Figure:
 
 
 def _kafka_panels(settings: Settings) -> None:
-    monitor = _monitor(settings.kafka_bootstrap_servers, settings.monitor_timeout_s)
+    monitor = _monitor()
     try:
         dlq = monitor.message_count(settings.topic_trades_dlq)
         rows = monitor.consumer_lag(consumer_groups(settings).values(), settings.topic_trades)
