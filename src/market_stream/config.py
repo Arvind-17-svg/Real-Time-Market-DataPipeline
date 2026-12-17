@@ -84,6 +84,11 @@ class Settings(BaseSettings):
     # --- Storage ---
     sqlite_path: str = "data/market.db"
 
+    # --- Dashboard and monitoring ---
+    dashboard_refresh_s: float = Field(default=5.0, ge=1)
+    dashboard_default_hours: int = Field(default=6, ge=1, le=48)
+    monitor_timeout_s: float = Field(default=5.0, gt=0)  # admin calls for lag and DLQ size
+
     # --- Logging ---
     log_level: str = "INFO"
 

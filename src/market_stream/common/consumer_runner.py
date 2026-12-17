@@ -227,6 +227,7 @@ class StatefulConsumer:
 
     def process_batch(self, messages: list[Message]) -> None:
         outputs = Outputs()
+        closed_by: dict[tuple[str, datetime], datetime] = {}
         last_offsets: dict[int, int] = {}
         for msg in messages:
             if not check_message(msg, self.log):
@@ -236,18 +237,23 @@ class StatefulConsumer:
                 continue  # partition revoked mid-batch
             trade = self._decoder.decode(msg)
             if trade is not None:
-                outputs.extend(part.processor.process(trade))
+                out = part.processor.process(trade)
+                for candle in out.candles:  # for the emission-latency columns
+                    closed_by.setdefault(
+                        (candle.product_id, candle.window_start), trade.received_at
+                    )
+                outputs.extend(out)
             part.next_offset = msg.offset() + 1
             last_offsets[msg.partition()] = msg.offset()
             self._records_seen += 1
             self._crash.tick()
-        self._publish(outputs)
+        self._publish(outputs, closed_by)
         self._commit(last_offsets)
 
-    def _publish(self, out: Outputs) -> None:
+    def _publish(self, out: Outputs, closed_by: dict[tuple[str, datetime], datetime]) -> None:
         if not out and len(self._producer) == 0:
             return
-        self._store.upsert(out.candles, out.alerts, out.gaps)
+        self._store.upsert(out.candles, out.alerts, out.gaps, closed_by=closed_by)
         for candle in out.candles:
             produce_with_retry(
                 self._producer,

@@ -74,7 +74,9 @@ Checked against the Coinbase Exchange docs and a live 90-second capture (3,709 t
 5. **Pinned versions** (all released 2026-12-02 or earlier): `apache/kafka:4.4.0`,
    Python 3.12, `confluent-kafka==2.16.2`, `websockets==17.4`, `pydantic==2.14.4`,
    `pydantic-settings==2.16.3`, `pytest==9.2.0`, `ruff==0.17.6`; later milestones:
-   `pyarrow==26.0.1`, `duckdb==2.0.1`, `streamlit==1.68.0`, `plotly==7.2.0`.
+   `pyarrow==26.0.1`, `duckdb==2.0.1`, `streamlit==1.68.0`, `plotly==7.2.0`;
+   `pandas==3.1.2` (released 2026-11-30; pulled in by Streamlit, pinned because the
+   dashboard uses it directly; approved in M5).
 
 ## Tech stack
 
@@ -284,6 +286,8 @@ Serialize `Decimal` as strings in JSON. Never convert prices to float in pipelin
 
 - For each consumer group, compute per-partition lag from committed offsets and watermark
   offsets without joining the group. Expose as a function the dashboard calls.
+- *(M5)* Uses the admin API only (`list_consumer_group_offsets`, `list_offsets`).
+  `lag = end - max(committed, log start)`; a partition with no commit has no lag value.
 
 ### Dashboard (`dashboard/app.py`)
 
@@ -292,6 +296,20 @@ Serialize `Decimal` as strings in JSON. Never convert prices to float in pipelin
   count, consumer lag per group, end-to-end latency (`received_at` minus `event_time`, p50 and
   p95 over the last 5 minutes).
 - Auto-refresh every few seconds. Read-only access to SQLite.
+- *(M5)* Queries live in `dashboard/queries.py` (unit-tested); the per-trade latency panel
+  reads recently written Parquet files with DuckDB. Time windows count back from the
+  newest data, so replays display too.
+
+### Measurements (`monitoring/report.py`, `monitoring/recovery.py`) *(M5)*
+
+- `report` computes every figure in "Measurements to capture" from durable data (Parquet
+  archive and SQLite), for a `--since`/`--until` window. Candle emission latency comes
+  from two SQLite columns written once per candle: `closed_by_received_at` and
+  `first_emitted_at`. Exchange time to `received_at` spans two clocks, so it is reported
+  as measured together with p95 - p50.
+- `recovery` kills the candle builder (SIGKILL) on live data, keeps it down, restarts it,
+  and times partition assignment and catch-up (committed past every offset that existed
+  at restart).
 
 ## Repository layout
 
@@ -333,8 +351,8 @@ Real-Time-Market-DataPipeline/
 │   │   ├── gaps/                  # detector.py (pure) + main.py
 │   │   └── raw_sink/              # writer.py + main.py
 │   ├── storage/sqlite_store.py    # written by consumers, read by the dashboard
-│   ├── monitoring/lag.py
-│   └── dashboard/app.py
+│   ├── monitoring/                # lag.py, report.py, recovery.py
+│   └── dashboard/                 # app.py (Streamlit), queries.py
 ├── scripts/
 │   ├── create_topics.py
 │   └── fixtures/make_injected_fixture.py  # injected gaps + spike, with expected results
@@ -343,6 +361,8 @@ Real-Time-Market-DataPipeline/
 │   │                              # injected_gaps_spike.jsonl.gz + .expected.json
 │   ├── common/                    # test_dlq.py, test_recovery.py
 │   ├── storage/                   # test_sqlite_store.py
+│   ├── monitoring/                # test_lag.py, test_report.py, test_recovery_bench.py
+│   ├── dashboard/                 # test_queries.py, test_app.py (Streamlit AppTest)
 │   ├── producers/                 # test_adapter.py, test_handler.py, test_replay.py, test_websocket.py
 │   ├── consumers/                 # test_candles.py, test_spikes.py, test_gaps.py, test_raw_sink.py,
 │   │                              # test_injected_fixture.py

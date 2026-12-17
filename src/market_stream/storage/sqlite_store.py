@@ -7,13 +7,18 @@ Every write is an idempotent upsert (design rule 5):
 
 Money is stored as TEXT (exact Decimal strings), times as fixed-width UTC ISO 8601
 ("2026-12-16T17:01:00.000000Z") so they sort correctly as text.
+
+Candles also keep two latency columns (M5), written once and never overwritten by a
+re-emission after a restart: `closed_by_received_at`, when our adapter received the trade
+whose arrival closed the window, and `first_emitted_at`, when the candle was first
+written. Both are local-clock times, so their difference is free of exchange clock skew.
 """
 
 from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -35,6 +40,8 @@ CREATE TABLE IF NOT EXISTS candles (
     trade_count         INTEGER NOT NULL,
     late_trades_dropped INTEGER NOT NULL,
     updated_at          TEXT    NOT NULL,
+    closed_by_received_at TEXT,
+    first_emitted_at      TEXT,
     PRIMARY KEY (product_id, window_start)
 ) WITHOUT ROWID;
 
@@ -60,7 +67,16 @@ CREATE TABLE IF NOT EXISTS gaps (
     PRIMARY KEY (product_id, first_missing_trade_id)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS gaps_by_time ON gaps (after_time);
+CREATE INDEX IF NOT EXISTS candles_by_time ON candles (window_start);
 """
+
+# Columns added after a table was first released: (table, column, type).
+MIGRATIONS = [
+    ("candles", "closed_by_received_at", "TEXT"),
+    ("candles", "first_emitted_at", "TEXT"),
+]
+
+CandleKey = tuple[str, datetime]  # (product_id, window_start)
 
 CANDLE_COLUMNS = (
     "product_id, window_start, window_end, open, high, low, close, volume, vwap, "
@@ -88,17 +104,41 @@ class SqliteStore:
             self._conn = sqlite3.connect(self.path, timeout=30, isolation_level=None)
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA synchronous=NORMAL")
+            self._migrate()
             self._conn.executescript(SCHEMA)
         self._conn.execute("PRAGMA busy_timeout=30000")
+
+    def _migrate(self) -> None:
+        """Add columns missing from a database created by an earlier version. Several
+        consumers open the database at once, so check and alter in one write transaction."""
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            for table, column, sql_type in MIGRATIONS:
+                existing = {r[1] for r in self._conn.execute(f"PRAGMA table_info({table})")}
+                if existing and column not in existing:
+                    self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {sql_type}")
+            self._conn.execute("COMMIT")
+        except BaseException:
+            self._conn.execute("ROLLBACK")
+            raise
 
     def upsert(
         self,
         candles: Iterable[Candle] = (),
         alerts: Iterable[Alert] = (),
         gaps: Iterable[Gap] = (),
+        *,
+        closed_by: Mapping[CandleKey, datetime] | None = None,
     ) -> None:
-        """Write candles, alerts and gaps in one transaction."""
+        """Write candles, alerts and gaps in one transaction. `closed_by` maps a candle's
+        (product_id, window_start) to the received_at of the trade that closed it."""
         now = iso_utc(datetime.now(UTC))
+        closed_by = closed_by or {}
+
+        def closed_by_of(c: Candle) -> str | None:
+            t = closed_by.get((c.product_id, c.window_start))
+            return iso_utc(t) if t is not None else None
+
         candle_rows = [
             (
                 c.product_id,
@@ -112,6 +152,8 @@ class SqliteStore:
                 _money(c.vwap),
                 c.trade_count,
                 c.late_trades_dropped,
+                now,
+                closed_by_of(c),
                 now,
             )
             for c in candles
@@ -146,15 +188,20 @@ class SqliteStore:
         cur.execute("BEGIN IMMEDIATE")
         try:
             cur.executemany(
-                f"""INSERT INTO candles ({CANDLE_COLUMNS}, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                f"""INSERT INTO candles ({CANDLE_COLUMNS}, updated_at,
+                        closed_by_received_at, first_emitted_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT (product_id, window_start) DO UPDATE SET
                         window_end = excluded.window_end, open = excluded.open,
                         high = excluded.high, low = excluded.low, close = excluded.close,
                         volume = excluded.volume, vwap = excluded.vwap,
                         trade_count = excluded.trade_count,
                         late_trades_dropped = excluded.late_trades_dropped,
-                        updated_at = excluded.updated_at""",
+                        updated_at = excluded.updated_at,
+                        closed_by_received_at = COALESCE(
+                            candles.closed_by_received_at, excluded.closed_by_received_at),
+                        first_emitted_at = COALESCE(
+                            candles.first_emitted_at, excluded.first_emitted_at)""",
                 candle_rows,
             )
             cur.executemany(

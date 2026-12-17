@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import sqlite3
+import threading
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -81,3 +83,69 @@ def test_gap_upsert_is_idempotent_and_round_trips(tmp_path: Path) -> None:
         store.upsert(gaps=[gap])
         store.upsert(gaps=[gap])
         assert store.gaps() == [gap]
+
+
+def _latency_columns(path: Path) -> tuple[str | None, str | None]:
+    conn = sqlite3.connect(path)
+    try:
+        return conn.execute(
+            "SELECT closed_by_received_at, first_emitted_at FROM candles"
+        ).fetchone()
+    finally:
+        conn.close()
+
+
+def test_latency_columns_keep_the_first_emission(tmp_path: Path) -> None:
+    closed_at = T0 + timedelta(minutes=1, seconds=5, microseconds=7)
+    with SqliteStore(tmp_path / "s.db") as store:
+        store.upsert([candle()], closed_by={("BTC-USD", T0): closed_at})
+        first = _latency_columns(tmp_path / "s.db")
+        # Re-emitted after a restart: much later, closed by a replayed trade.
+        store.upsert([candle()], closed_by={("BTC-USD", T0): closed_at + timedelta(hours=1)})
+    assert first[0] == "2026-12-16T12:01:05.000007Z"
+    assert first[1] is not None
+    assert _latency_columns(tmp_path / "s.db") == first
+
+
+def _create_old_database(path: Path) -> None:
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        """CREATE TABLE candles (product_id TEXT NOT NULL, window_start TEXT NOT NULL,
+               window_end TEXT NOT NULL, open TEXT NOT NULL, high TEXT NOT NULL,
+               low TEXT NOT NULL, close TEXT NOT NULL, volume TEXT NOT NULL,
+               vwap TEXT NOT NULL, trade_count INTEGER NOT NULL,
+               late_trades_dropped INTEGER NOT NULL, updated_at TEXT NOT NULL,
+               PRIMARY KEY (product_id, window_start)) WITHOUT ROWID;"""
+    )
+    conn.close()
+
+
+def test_old_database_gains_latency_columns(tmp_path: Path) -> None:
+    path = tmp_path / "old.db"
+    _create_old_database(path)
+    with SqliteStore(path) as store:
+        store.upsert([candle()])
+        assert store.candles() == [candle()]
+    assert _latency_columns(path)[0] is None
+
+
+def test_consumers_opening_an_old_database_at_once_all_succeed(tmp_path: Path) -> None:
+    path = tmp_path / "old.db"
+    _create_old_database(path)
+    barrier = threading.Barrier(8)
+    errors: list[BaseException] = []
+
+    def open_store() -> None:
+        barrier.wait()
+        try:
+            SqliteStore(path).close()
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=open_store) for _ in range(8)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    assert errors == []
+    assert _latency_columns(path) is None  # columns exist; table is empty
